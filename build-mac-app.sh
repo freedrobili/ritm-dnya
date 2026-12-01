@@ -5,7 +5,10 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR"
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
 
-swift build -c release
+swift build -c release --arch arm64
+swift build -c release --arch x86_64
+ARM_BUILD="$(swift build -c release --arch arm64 --show-bin-path)"
+INTEL_BUILD="$(swift build -c release --arch x86_64 --show-bin-path)"
 APP="$SCRIPT_DIR/build/Ритм дня.app"
 CONTENTS="$APP/Contents"
 RESOURCES="$CONTENTS/Resources"
@@ -13,7 +16,7 @@ ICONSET="$SCRIPT_DIR/build/Planer.iconset"
 ICON_SOURCE="$SCRIPT_DIR/build/planer-icon-source"
 rm -rf "$APP" "$ICONSET" "$ICON_SOURCE"
 mkdir -p "$CONTENTS/MacOS" "$RESOURCES" "$ICONSET" "$ICON_SOURCE"
-cp .build/release/Planer "$CONTENTS/MacOS/Planer"
+lipo -create "$ARM_BUILD/Planer" "$INTEL_BUILD/Planer" -output "$CONTENTS/MacOS/Planer"
 SOURCE_ICON="$SCRIPT_DIR/Assets/icon-512.png"
 sips -z 16 16 "$SOURCE_ICON" --out "$ICON_SOURCE/16.png" >/dev/null
 sips -z 32 32 "$SOURCE_ICON" --out "$ICON_SOURCE/32.png" >/dev/null
@@ -43,8 +46,29 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <key>CFBundleIconFile</key><string>Planer</string>
     <key>CFBundleIdentifier</key><string>ru.local.planer</string>
     <key>CFBundleName</key><string>Ритм дня</string>
-    <key>CFBundleShortVersionString</key><string>1.0.0</string>
-    <key>CFBundleVersion</key><string>1</string>
+    <key>CFBundleShortVersionString</key><string>1.1.0</string>
+    <key>CFBundleVersion</key><string>2</string>
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key><string>График «Ритма дня»</string>
+            <key>CFBundleTypeRole</key><string>Viewer</string>
+            <key>LSHandlerRank</key><string>Owner</string>
+            <key>LSItemContentTypes</key><array><string>ru.local.planer.schedule</string></array>
+        </dict>
+    </array>
+    <key>UTExportedTypeDeclarations</key>
+    <array>
+        <dict>
+            <key>UTTypeIdentifier</key><string>ru.local.planer.schedule</string>
+            <key>UTTypeDescription</key><string>График «Ритма дня»</string>
+            <key>UTTypeConformsTo</key><array><string>public.json</string><string>public.content</string></array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key><array><string>ritmplan</string></array>
+            </dict>
+        </dict>
+    </array>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>NSHighResolutionCapable</key><true/>

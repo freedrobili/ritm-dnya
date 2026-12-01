@@ -17,6 +17,14 @@ struct ContentView: View {
     @AppStorage("planner.customBackground") private var customBackground = ""
     @AppStorage("planner.corner") private var corner = 12.0
     @State private var showingImport = false
+    @State private var importingFriend = false
+    @State private var exportingFriend = false
+    @State private var pendingFriend: SharedSchedule?
+    @State private var incomingName: String?
+    @State private var exchangeError: String?
+    @State private var plannerOwner: UUID?
+    @State private var comparisonOwner: UUID?
+    @AppStorage("planner.sharedScheduleSource") private var sharedSource = ""
     @State private var message: String?
     @AppStorage("planner.weekMode") private var weekMode = false
     private var palette: RhythmPalette {
@@ -29,9 +37,9 @@ struct ContentView: View {
                 Text("ПЛАНЕР").font(.caption.weight(.medium)).foregroundStyle(palette.muted).padding(.horizontal, 22).padding(.top, 24).padding(.bottom, 8)
                 sidebarButton("Сегодня", symbol: "calendar", section: .planner)
                 sidebarButton("Неделя", symbol: "calendar.day.timeline.left", section: .planner, showsWeek: true)
-                sidebarButton("Задачи", symbol: PlannerSection.tasks.symbol, section: .tasks)
+                sidebarButton(PlannerSection.tasks.rawValue, symbol: PlannerSection.tasks.symbol, section: .tasks)
                 sidebarButton("Пары", symbol: PlannerIcon.lesson, section: .classes)
-                sidebarButton("Привычки", symbol: "checkmark.circle", section: .habits)
+                sidebarButton(PlannerSection.workouts.rawValue, symbol: PlannerSection.workouts.symbol, section: .workouts)
                 sidebarButton("Люди", symbol: "person.2", section: .people)
                 sidebarButton("Статистика", symbol: "chart.bar", section: .statistics)
                 Spacer()
@@ -45,11 +53,14 @@ struct ContentView: View {
             Rectangle().fill(palette.line).frame(width: 1)
             Group {
                 switch section {
-                case .planner: PlannerView(date: $plannerDate, weekMode: $weekMode)
+                case .planner:
+                    PlannerView(date: $plannerDate, weekMode: $weekMode, selectedPersonID: $plannerOwner,
+                                overlayPersonID: $comparisonOwner, importFriend: openFriendPicker)
                 case .tasks: TasksView()
                 case .classes: ClassesView()
-                case .people: PeopleView()
-                case .habits: HabitsView()
+                case .people:
+                    PeopleView(shareOwn: openOwnSharing, importFriend: openFriendPicker, compare: compareSchedule)
+                case .workouts: WorkoutsView()
                 case .statistics: StatisticsView()
                 case .appearance: AppearanceView()
                 }
@@ -67,9 +78,34 @@ struct ContentView: View {
                 guard let url = try result.get().first else { return }
                 let access = url.startAccessingSecurityScopedResource(); defer { if access { url.stopAccessingSecurityScopedResource() } }
                 let summary = try LegacyImporter.importDatabase(at: url, into: context)
-                message = "Перенесено: задач — \(summary.tasks), пар — \(summary.classes), людей — \(summary.people), привычек — \(summary.habits), тегов — \(summary.tags)."
+                message = "Перенесено: задач — \(summary.tasks), пар — \(summary.classes), людей — \(summary.people), тренировок — \(summary.habits), тегов — \(summary.tags)."
             } catch { message = error.localizedDescription }
         }
+        .background {
+            Color.clear.fileImporter(isPresented: $importingFriend, allowedContentTypes: [.ritmSchedule]) { result in
+                do { openFriendFile(try result.get()) }
+                catch { exchangeError = error.localizedDescription }
+            }
+        }
+        .onOpenURL { url in
+            if url.isFileURL && url.pathExtension.lowercased() == SharedSchedule.fileExtension {
+                openFriendFile(url)
+            }
+        }
+        .sheet(isPresented: $exportingFriend) {
+            if let id = UUID(uuidString: sharedSource) {
+                ShareOwnScheduleView(sourceID: id)
+            }
+        }
+        .sheet(item: $pendingFriend) { schedule in
+            ImportFriendScheduleView(schedule: schedule, existingName: incomingName) { personID, overlay in
+                pendingFriend = nil
+                if overlay { compareSchedule(personID) }
+            }
+        }
+        .alert("Не удалось открыть график", isPresented: Binding(
+            get: { exchangeError != nil }, set: { if !$0 { exchangeError = nil } }
+        )) { Button("OK") { exchangeError = nil } } message: { Text(exchangeError ?? "") }
         .tint(palette.accent)
         .environment(\.dynamicTypeSize, textSize == "s" ? .small : (textSize == "l" ? .large : .medium))
         .environment(\.font, .system(.body, design: fontName == "classic" ? .serif : (fontName == "rounded" ? .rounded : (fontName == "mono" ? .monospaced : .default))))
@@ -77,6 +113,35 @@ struct ContentView: View {
         .alert("Перенос данных", isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })) {
             Button("Хорошо") { message = nil }
         } message: { Text(message ?? "") }
+    }
+
+    private func openOwnSharing() {
+        if UUID(uuidString: sharedSource) == nil { sharedSource = UUID().uuidString }
+        exportingFriend = true
+    }
+
+    private func openFriendPicker() {
+        importingFriend = true
+    }
+
+    private func openFriendFile(_ url: URL) {
+        do {
+            let schedule = try SharedSchedule.read(from: url)
+            guard schedule.sourceID != UUID(uuidString: sharedSource) else { throw ScheduleExchangeError.ownSchedule }
+            incomingName = try SharedScheduleStore.incomingPerson(for: schedule, in: context)?.name
+            section = .people
+            pendingFriend = schedule
+        } catch {
+            exchangeError = error.localizedDescription
+        }
+    }
+
+    private func compareSchedule(_ personID: UUID) {
+        plannerOwner = nil
+        comparisonOwner = personID
+        plannerDate = .now.plannerDay
+        weekMode = true
+        section = .planner
     }
 
     private func sidebarButton(_ title: String, symbol: String, section target: PlannerSection, showsWeek: Bool = false) -> some View {
@@ -189,27 +254,27 @@ struct RhythmPalette {
 
 struct PlannerView: View {
     @Environment(\.modelContext) private var context
-    @Query(sort: \PlannerTask.day) private var allTasks: [PlannerTask]
+    @Query(sort: \PlannerTask.day) private var tasks: [PlannerTask]
     @Query(sort: \PlannerTag.name) private var tags: [PlannerTag]
     @Query(sort: \ClassMeeting.startsAt) private var classes: [ClassMeeting]
     @Query(sort: \PlannerPerson.position) private var people: [PlannerPerson]
     @Query private var settings: [PlannerSetting]
     @Binding var date: Date
     @Binding var weekMode: Bool
-    @State private var selectedPersonID: UUID?
-    @State private var overlayPersonID: UUID?
+    @Binding var selectedPersonID: UUID?
+    @Binding var overlayPersonID: UUID?
+    let importFriend: () -> Void
     @State private var selectedTagID: UUID?
     @State private var quickText = ""
     @State private var composerTitle = ""
     @State private var composerDetails = ""
-    @State private var composerIcon = PlannerIcon.taskDefault
-    @State private var composerHasTime = true
     @State private var composerStart = Date.now
     @State private var composerEnd = Date.now.addingTimeInterval(3600)
     @State private var composerTagIDs: Set<UUID> = []
     @State private var editingTask: PlannerTask?
     @State private var editingLesson: ClassMeeting?
     @State private var showingTagEditor = false
+    @State private var scheduleToShare: ScheduleSnapshot?
     @AppStorage("planner.density") private var density = "comfortable"
     @AppStorage("planner.lessonColor") private var lessonColor = "#7444c4"
     @AppStorage("planner.dayStart") private var dayStart = 7
@@ -218,20 +283,32 @@ struct PlannerView: View {
     @State private var undoSnapshot: TaskSnapshot?
     @FocusState private var isComposerTitleFocused: Bool
 
+    private var allTasks: [PlannerTask] { tasks.filter { $0.isBoardTask == false } }
     private var visibleTasks: [PlannerTask] { allTasks.filter { $0.deletedAt == nil && $0.personID == selectedPersonID && (selectedTagID == nil || $0.tagIDs.contains(selectedTagID!)) } }
     private var overlayTasks: [PlannerTask] { guard let overlayPersonID else { return [] }; return allTasks.filter { $0.deletedAt == nil && $0.personID == overlayPersonID && (selectedTagID == nil || $0.tagIDs.contains(selectedTagID!)) } }
     private var selectedPersonName: String { selectedPersonID.flatMap { id in people.first { $0.id == id }?.name } ?? "Я" }
     private var overlayPerson: PlannerPerson? { people.first { $0.id == overlayPersonID } }
     @Environment(\.rhythmPalette) private var palette
-    private var hasInvalidComposerTime: Bool { composerHasTime && clockText(composerEnd) <= clockText(composerStart) }
+    private var hasInvalidComposerTime: Bool { clockText(composerEnd) <= clockText(composerStart) }
+    private var scheduleTasks: [PlannerTask] {
+        let tasks = visibleTasks + overlayTasks
+        return weekMode ? tasks : tasks.filter { plannerClockMinutes($0.startsAt) != nil }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             header
             if weekMode { weekGrid } else { dayContent }
         }
+        .onChange(of: people.map(\.id), initial: true) { _, ids in
+            if let selectedPersonID, !ids.contains(selectedPersonID) { self.selectedPersonID = nil }
+            if let overlayPersonID, !ids.contains(overlayPersonID) { self.overlayPersonID = nil }
+        }
         .sheet(item: $editingTask) { task in TaskEditor(task: task, date: task.day, personID: task.personID, tags: tags) }
         .sheet(isPresented: $showingTagEditor) { TagManagerView() }
+        .sheet(item: $scheduleToShare) { schedule in
+            ScheduleShareView(schedule: schedule)
+        }
         .sheet(item: $editingLesson) { lesson in
             ClassEditor(lesson: lesson, people: people, personID: lesson.personID)
         }
@@ -258,10 +335,12 @@ struct PlannerView: View {
                 Text(weekMode ? weekTitle : date.russianDay)
                     .font(.title3).foregroundStyle(palette.muted)
                 Spacer()
-                let displayedDays = weekMode ? monday...monday.addingDays(6) : date.plannerDay...date.plannerDay
-                let current = visibleTasks.filter { displayedDays.contains($0.day) }
-                Text("\(current.filter(\.isDone).count) из \(current.count) выполнено")
-                    .font(.subheadline).foregroundStyle(palette.muted)
+                if weekMode {
+                    let week = monday...monday.addingDays(6)
+                    let current = visibleTasks.filter { week.contains($0.day) }
+                    Text("\(current.filter(\.isDone).count) из \(current.count) выполнено")
+                        .font(.subheadline).foregroundStyle(palette.muted)
+                }
             }
             HStack(spacing: 12) {
                 Menu {
@@ -272,26 +351,33 @@ struct PlannerView: View {
                 } label: {
                     Label(selectedPersonName, systemImage: "person.crop.circle").font(.subheadline).lineLimit(1)
                 }
-                if !people.isEmpty {
-                    Menu {
+                Menu {
+                    if overlayPersonID != nil {
                         Button("Без наложения") { overlayPersonID = nil }
-                        ForEach(people.filter { $0.id != selectedPersonID }) { person in
-                            Button(person.name) { overlayPersonID = person.id }
-                        }
-                    } label: {
-                        Label(overlayPerson.map { "Вместе с \($0.name)" } ?? "Сравнить графики", systemImage: "square.3.layers.3d")
-                            .font(.subheadline)
-                            .lineLimit(1)
+                        Divider()
                     }
+                    ForEach(people.filter { $0.id != selectedPersonID }) { person in
+                        Button(person.name) { overlayPersonID = person.id }
+                    }
+                    if !people.isEmpty { Divider() }
+                    Button("Импортировать график друга…", systemImage: "square.and.arrow.down", action: importFriend)
+                } label: {
+                    Label(overlayPerson.map { "Вместе с \($0.name)" } ?? "Сравнить графики", systemImage: "square.3.layers.3d")
+                        .font(.subheadline)
+                        .lineLimit(1)
                 }
                 Spacer()
                 Button { date = date.addingDays(-7) } label: { Image(systemName: "chevron.left") }.accessibilityLabel("Предыдущая неделя")
                 Button("Сегодня") { date = .now.plannerDay; weekMode = false }
                 Button { date = date.addingDays(7) } label: { Image(systemName: "chevron.right") }.accessibilityLabel("Следующая неделя")
                 Button(action: exportSchedule) {
-                    Label("Экспорт", systemImage: "square.and.arrow.up")
+                    Label("Экспорт", systemImage: "square.and.arrow.down")
                 }
                 .help("Сохранить план в HTML или SVG")
+                Button { scheduleToShare = scheduleSnapshot() } label: {
+                    Label("Поделиться", systemImage: "square.and.arrow.up")
+                }
+                .help("Поделиться расписанием дня или недели")
             }
             if !weekMode { weekStrip }
         }
@@ -322,33 +408,15 @@ struct PlannerView: View {
     }
 
     private var dayContent: some View {
-        let dayTasks = visibleTasks.filter { $0.day == date.plannerDay }
-        let dayOverlayTasks = overlayTasks.filter { $0.day == date.plannerDay }
-        let dayClasses = lessons(on: date)
-        let entries = dayClasses.map { PlannerCalendarEntry(lesson: $0, isOverlay: $0.personID != selectedPersonID) } + (dayTasks + dayOverlayTasks).compactMap { task in task.startsAt.map { _ in PlannerCalendarEntry(task: task, isOverlay: task.personID != selectedPersonID) } }
+        let dayTasks = scheduleTasks.filter { $0.day == date.plannerDay }
+        let entries = lessons(on: date).map { PlannerCalendarEntry(lesson: $0, isOverlay: $0.personID != selectedPersonID) }
+            + dayTasks.map { PlannerCalendarEntry(task: $0, isOverlay: $0.personID != selectedPersonID) }
+
         return HStack(spacing: 0) {
             ScrollView {
-                VStack(alignment: .leading, spacing: 24) {
-                    taskComposer
-                    HStack {
-                        Text(date == .now.plannerDay ? "Задачи на сегодня" : "Задачи на день").font(.title2.bold())
-                        Spacer()
-                        Menu {
-                            Button("Все") { selectedTagID = nil }
-                            ForEach(tags) { tag in Button(tag.name) { selectedTagID = tag.id } }
-                            Divider()
-                            Button("Управлять тегами") { showingTagEditor = true }
-                        } label: { Text(selectedTagID.flatMap { id in tags.first { $0.id == id }?.name } ?? "Все").font(.subheadline) }
-                    }
-                    if dayTasks.isEmpty && dayOverlayTasks.isEmpty {
-                        Text("Задач пока нет. Добавьте первую выше.").foregroundStyle(palette.muted)
-                    }
-                    ForEach((dayTasks + dayOverlayTasks).sorted { ($0.isDone ? 1 : 0, $0.startsAt ?? "99:99") < ($1.isDone ? 1 : 0, $1.startsAt ?? "99:99") }) { task in
-                        taskRow(task, isOverlay: task.personID != selectedPersonID)
-                        Rectangle().fill(palette.line).frame(height: 1)
-                    }
-                }
-                .padding(.horizontal, 30).padding(.bottom, 30)
+                taskComposer
+                    .padding(.horizontal, 30)
+                    .padding(.bottom, 30)
             }
             .frame(minWidth: 430, maxWidth: .infinity, maxHeight: .infinity)
             Rectangle().fill(palette.line).frame(width: 1)
@@ -356,12 +424,28 @@ struct PlannerView: View {
                 HStack {
                     Text("Ритм дня").font(.title2.bold())
                     Spacer()
+                    if !tags.isEmpty {
+                        Menu {
+                            Button("Все теги") { selectedTagID = nil }
+                            ForEach(tags) { tag in Button(tag.name) { selectedTagID = tag.id } }
+                        } label: {
+                            let tagName = tags.first { $0.id == selectedTagID }?.name
+                            Label(tagName ?? "Все теги", systemImage: "line.3.horizontal.decrease")
+                                .font(.subheadline)
+                                .lineLimit(1)
+                        }
+                        .accessibilityLabel("Фильтр расписания по тегу")
+                        .help("Фильтр расписания по тегу")
+                        .frame(maxWidth: 155, alignment: .trailing)
+                    }
                 }
                 Text(date.formatted(.dateTime.locale(Locale(identifier: "ru_RU")).weekday(.wide)).capitalized).foregroundStyle(palette.muted)
                 if overlayPersonID != nil {
                     Text("Свободно вместе: \(commonFreeSlots(on: date).joined(separator: " · "))").font(.caption).foregroundStyle(palette.muted)
                 }
-                timeline(entries: entries).padding(.top, 20)
+                timeline(entries: entries)
+                    .id(date.plannerDay)
+                    .padding(.top, 20)
             }
             .padding(.horizontal, 28).padding(.top, 26)
             .frame(minWidth: 340, maxWidth: 440, maxHeight: .infinity, alignment: .topLeading)
@@ -371,8 +455,13 @@ struct PlannerView: View {
     private func timeline(entries: [PlannerCalendarEntry]) -> some View {
         let start = min(max(dayStart, 0), 23)
         let end = min(max(dayEnd, start), 23)
-        let firstHour = max(0, min(start, entries.map { clockMinutes($0.time) / 60 }.min() ?? start))
-        let lastHour = min(23, max(end, entries.map { clockMinutes($0.time) / 60 }.max() ?? end))
+        let entriesByHour = Dictionary(grouping: entries) { entry in
+            plannerClockMinutes(entry.time).map { $0 / 60 }
+        }
+        let scheduledHours = entriesByHour.keys.compactMap { $0 }
+        let firstHour = scheduledHours.min() ?? start
+        let lastHour = max(end, scheduledHours.max() ?? end)
+        let rowHeight: CGFloat = density == "compact" ? 60 : (density == "spacious" ? 92 : 76)
         return ScrollView {
             VStack(spacing: 0) {
                 ForEach(firstHour...lastHour, id: \.self) { hour in
@@ -382,7 +471,7 @@ struct PlannerView: View {
                             .frame(width: 54, alignment: .trailing)
                         Rectangle().fill(palette.line).frame(width: 1)
                         VStack(spacing: 6) {
-                            ForEach(entries.filter { clockMinutes($0.time) / 60 == hour }) { entry in
+                            ForEach(entriesByHour[hour, default: []]) { entry in
                                 if let task = entry.task, !entry.isOverlay {
                                     Button { editingTask = task } label: { timelineEvent(entry).contentShape(Rectangle()) }
                                         .buttonStyle(RhythmPressStyle())
@@ -396,15 +485,17 @@ struct PlannerView: View {
                                 }
                             }
                         }.frame(maxWidth: .infinity, alignment: .leading)
-                    }.frame(minHeight: 76, alignment: .top)
+                    }.frame(minHeight: rowHeight, alignment: .top)
                 }
             }
         }
+        .id(firstHour)
     }
 
     private func timelineEvent(_ entry: PlannerCalendarEntry) -> some View {
         HStack(alignment: .top, spacing: 8) {
-            Image(systemName: entry.lesson == nil ? (entry.task?.icon ?? PlannerIcon.taskDefault) : PlannerIcon.lesson)
+            Image(systemName: timelineIcon(for: entry))
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
                 Text(entry.task?.title ?? entry.lesson?.subject ?? "").font(.subheadline.weight(.medium)).lineLimit(2)
                 Text(entry.time + ((entry.task?.endsAt ?? entry.lesson?.endsAt).map { "–\($0)" } ?? ""))
@@ -418,9 +509,19 @@ struct PlannerView: View {
         .rhythmCard(padding: 0)
     }
 
+    private func timelineIcon(for entry: PlannerCalendarEntry) -> String {
+        if entry.lesson != nil { return PlannerIcon.lesson }
+        guard let task = entry.task else { return PlannerIcon.taskDefault }
+        let assignedTags = tags.filter { task.tagIDs.contains($0.id) }
+        guard let tag = assignedTags.first(where: { $0.id == selectedTagID }) ?? assignedTags.first else {
+            return PlannerIcon.taskDefault
+        }
+        return tag.icon ?? PlannerIcon.tagDefault
+    }
+
     private var taskComposer: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Новая задача").font(.headline)
+            Text("Новая запись").font(.headline)
             TextField("Что нужно сделать?", text: $composerTitle)
                 .font(.title3).textFieldStyle(.plain).focused($isComposerTitleFocused)
                 .rhythmCard(padding: 12, compact: true)
@@ -470,11 +571,10 @@ struct PlannerView: View {
             }
             Rectangle().fill(palette.line).frame(height: 1)
             HStack {
-                Toggle("По времени", isOn: $composerHasTime).toggleStyle(.checkbox)
-                if composerHasTime {
-                    DatePicker("С", selection: $composerStart, displayedComponents: .hourAndMinute).labelsHidden()
-                    DatePicker("До", selection: $composerEnd, displayedComponents: .hourAndMinute).labelsHidden()
-                } else { Text("Без времени").foregroundStyle(palette.muted) }
+                DatePicker("С", selection: $composerStart, displayedComponents: .hourAndMinute)
+                    .accessibilityLabel("Начало записи")
+                DatePicker("До", selection: $composerEnd, displayedComponents: .hourAndMinute)
+                    .accessibilityLabel("Конец записи")
                 Spacer()
                 Button("Добавить ↵", action: addComposedTask)
                     .buttonStyle(.borderedProminent).tint(palette.accent).foregroundStyle(palette.onAccent)
@@ -484,7 +584,6 @@ struct PlannerView: View {
             DisclosureGroup("Дополнительно") {
                 VStack(alignment: .leading, spacing: 8) {
                     DatePicker("Дата", selection: $date, displayedComponents: .date)
-                    PlannerIconPicker(selection: $composerIcon, title: "Значок задачи")
                     TextField("Заметка", text: $composerDetails).textFieldStyle(.roundedBorder)
                     HStack {
                         TextField("Быстрый ввод", text: $quickText).onSubmit(addQuickTask)
@@ -548,7 +647,7 @@ struct PlannerView: View {
                             .help("Изменить пару")
                     }
                 } else if let task = entry.task {
-                    taskRow(task, isOverlay: entry.isOverlay, compact: true)
+                    weekTaskRow(task, isOverlay: entry.isOverlay)
                 }
             }
             if entries.isEmpty {
@@ -565,12 +664,12 @@ struct PlannerView: View {
         return "\(monday.formatted(format)) – \(monday.addingDays(6).formatted(format))"
     }
 
-    private func taskRow(_ task: PlannerTask, isOverlay: Bool = false, compact: Bool = false) -> some View {
-        HStack(alignment: compact ? .top : .center, spacing: compact ? 4 : 10) {
+    private func weekTaskRow(_ task: PlannerTask, isOverlay: Bool) -> some View {
+        HStack(alignment: .top, spacing: 4) {
             Button { task.isDone.toggle(); save() } label: { Image(systemName: task.isDone ? "checkmark.circle.fill" : "circle")
-                    .font(compact ? .subheadline : .title2)
+                    .font(.subheadline)
                     .foregroundStyle(task.isDone ? palette.accent : palette.foreground)
-                    .frame(width: compact ? 20 : 32, height: compact ? 24 : 32)
+                    .frame(width: 20, height: 24)
                     .contentShape(Rectangle())
             }
                 .buttonStyle(RhythmPressStyle())
@@ -578,23 +677,14 @@ struct PlannerView: View {
                 .accessibilityLabel(task.isDone ? "Отметить невыполненной: \(task.title)" : "Отметить выполненной: \(task.title)")
             Button { editingTask = task } label: {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(task.title).font(compact ? .caption.weight(.medium) : .body).strikethrough(task.isDone).foregroundStyle(task.isDone ? palette.muted : palette.foreground).lineLimit(2)
+                    Text(task.title).font(.caption.weight(.medium)).strikethrough(task.isDone).foregroundStyle(task.isDone ? palette.muted : palette.foreground).lineLimit(2)
                     HStack(spacing: 5) {
                         if let time = task.startsAt {
-                            Text(time + (task.endsAt.map { "–\($0)" } ?? "") + (compact ? "" : " · " + duration(task)))
+                            Text(time + (task.endsAt.map { "–\($0)" } ?? ""))
                                 .monospacedDigit()
                         }
                         if isConflicting(task) { Label("Конфликт", systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange) }
                         if isOverlay { Text(overlayPerson?.name ?? "Другой график") }
-                        ForEach(compact ? [] : task.tagIDs, id: \.self) { tagID in
-                            if let tag = tags.first(where: { $0.id == tagID }) {
-                                Label(tag.name, systemImage: tag.icon ?? PlannerIcon.tagDefault)
-                                    .font(.caption2)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(PlannerPalette.color(tag.color).opacity(0.14), in: Capsule())
-                            }
-                        }
                     }.font(.caption).foregroundStyle(palette.muted).lineLimit(1)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -608,16 +698,8 @@ struct PlannerView: View {
                     Button("Удалить", role: .destructive) { delete(task) }
                 }
             }
-            if !isOverlay && !compact {
-                Button { delete(task) } label: {
-                    Image(systemName: "trash").frame(width: 30, height: 30).contentShape(Rectangle())
-                }
-                .buttonStyle(RhythmPressStyle())
-                .accessibilityLabel("Удалить задачу: \(task.title)")
-                .help("Удалить задачу")
-            }
         }
-        .padding(.vertical, compact ? 2 : (density == "compact" ? 6 : (density == "spacious" ? 16 : 11)))
+        .padding(.vertical, 2)
         .modifier(TaskDrag(id: task.id, enabled: !isOverlay))
         .disabled(isOverlay)
     }
@@ -634,24 +716,25 @@ struct PlannerView: View {
     }
 
     private func lessons(on day: Date) -> [ClassMeeting] {
-        let semesterStart = settingDate("semester_start"), semesterEnd = settingDate("semester_end")
-        guard (semesterStart == nil || day >= semesterStart!) && (semesterEnd == nil || day <= semesterEnd!) else { return [] }
-        let isoCalendar = Calendar(identifier: .iso8601)
-        let start = semesterStart.map { isoCalendar.dateInterval(of: .weekOfYear, for: $0)!.start } ?? isoCalendar.dateInterval(of: .weekOfYear, for: day)!.start
-        let currentMonday = isoCalendar.dateInterval(of: .weekOfYear, for: day)!.start
-        let week = semesterStart.map { _ in max(1, (isoCalendar.dateComponents([.day], from: start, to: currentMonday).day ?? 0) / 7 + 1) } ?? isoCalendar.component(.weekOfYear, from: day)
-        let isOdd = week % 2 != 0
-        return classes.filter { $0.weekday == day.plannerWeekday && ($0.personID == selectedPersonID || (overlayPersonID != nil && $0.personID == overlayPersonID)) && ($0.weekParity == "all" || ($0.weekParity == "odd") == isOdd) }.sorted { $0.startsAt < $1.startsAt }
+        var owners = [selectedPersonID]
+        if let overlayPersonID, overlayPersonID != selectedPersonID { owners.append(overlayPersonID) }
+        let localSemester = ScheduleSemester.local(settings: settings)
+        return owners.flatMap { owner -> [ClassMeeting] in
+            let semester = ScheduleSemester.imported(personID: owner, settings: settings) ?? localSemester
+            let activeParities = ["all", "odd", "even"].filter { semester.includes(day: day, parity: $0) }
+            return classes.filter {
+                $0.personID == owner && $0.weekday == day.plannerWeekday && activeParities.contains($0.weekParity)
+            }
+        }.sorted { $0.startsAt < $1.startsAt }
     }
-    private func settingDate(_ key: String) -> Date? { settings.first(where: { $0.key == key }).flatMap { parsePlannerDate($0.value) } }
     private func addComposedTask() {
         let title = composerTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty, !hasInvalidComposerTime else { return }
-        let start = composerHasTime ? clockText(composerStart) : nil
-        let end = composerHasTime ? clockText(composerEnd) : nil
-        let task = PlannerTask(title: title, details: composerDetails.trimmingCharacters(in: .whitespacesAndNewlines), day: date, startsAt: start, endsAt: end, personID: selectedPersonID, tagIDs: Array(composerTagIDs), icon: composerIcon)
+        let start = clockText(composerStart)
+        let end = clockText(composerEnd)
+        let task = PlannerTask(title: title, details: composerDetails.trimmingCharacters(in: .whitespacesAndNewlines), day: date, startsAt: start, endsAt: end, personID: selectedPersonID, tagIDs: Array(composerTagIDs))
         context.insert(task); save()
-        composerTitle = ""; composerDetails = ""; composerTagIDs = []; composerIcon = PlannerIcon.taskDefault
+        composerTitle = ""; composerDetails = ""; composerTagIDs = []
         setCurrentComposerTime()
     }
     private func setCurrentComposerTime() {
@@ -667,7 +750,10 @@ struct PlannerView: View {
     private func addQuickTask() {
         guard !quickText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         let parsed = QuickTaskParser.parse(quickText, reference: date, tags: tags)
-        let task = PlannerTask(title: parsed.title, day: parsed.day, startsAt: parsed.time, endsAt: parsed.end, personID: selectedPersonID, tagIDs: parsed.tagIDs)
+        guard !parsed.title.isEmpty, parsed.time != nil || !hasInvalidComposerTime else { return }
+        let start = parsed.time ?? clockText(composerStart)
+        let end = parsed.time == nil ? clockText(composerEnd) : parsed.end
+        let task = PlannerTask(title: parsed.title, day: parsed.day, startsAt: start, endsAt: end, personID: selectedPersonID, tagIDs: parsed.tagIDs)
         context.insert(task); save(); quickText = ""
     }
     private func move(_ ids: [String], to target: Date, hour: Int?) -> Bool {
@@ -697,10 +783,6 @@ struct PlannerView: View {
     }
     private func clockText(_ minute: Int) -> String { String(format: "%02d:%02d", minute / 60, minute % 60) }
     private func save() { try? context.save() }
-    private func duration(_ task: PlannerTask) -> String {
-        guard let start = task.startsAt, let end = task.endsAt else { return "1 ч" }
-        let minutes = max(0, clockMinutes(end) - clockMinutes(start)); return minutes >= 60 ? "\(minutes / 60) ч\(minutes % 60 == 0 ? "" : " \(minutes % 60) мин")" : "\(minutes) мин"
-    }
     private func isConflicting(_ task: PlannerTask) -> Bool {
         guard let start = task.startsAt else { return false }
         let startMinute = clockMinutes(start)
@@ -709,30 +791,51 @@ struct PlannerView: View {
             lesson.personID == task.personID && clockMinutes(lesson.startsAt) < endMinute && clockMinutes(lesson.endsAt) > startMinute
         }
     }
+    private func scheduleSnapshot() -> ScheduleSnapshot {
+        let days = weekMode ? (0..<7).map { monday.addingDays($0) } : [date.plannerDay]
+        let tasks = scheduleTasks
+        return ScheduleSnapshot(
+            title: weekMode ? "Неделя · " + weekTitle : date.russianDay.capitalized,
+            owner: selectedPersonID == nil ? "Мой график" : selectedPersonName,
+            overlay: overlayPerson?.name,
+            tag: tags.first { $0.id == selectedTagID }?.name,
+            days: days.map { day in
+                let taskEntries = tasks.filter { $0.day == day }.map { task in
+                    ScheduleSnapshot.Entry(
+                        id: task.id, title: task.title, start: task.startsAt, end: task.endsAt,
+                        detail: "", isLesson: false, isDone: task.isDone, isOverlay: task.personID != selectedPersonID
+                    )
+                }
+                let lessonEntries = lessons(on: day).map { lesson in
+                    ScheduleSnapshot.Entry(
+                        id: lesson.id, title: lesson.subject, start: lesson.startsAt, end: lesson.endsAt,
+                        detail: [lesson.room, lesson.groupName].filter { !$0.isEmpty }.joined(separator: " · "),
+                        isLesson: true, isDone: false, isOverlay: lesson.personID != selectedPersonID
+                    )
+                }
+                return ScheduleSnapshot.Day(date: day, entries: lessonEntries + taskEntries)
+            }
+        )
+    }
+
     private func exportSchedule() {
         let panel = NSSavePanel(); panel.nameFieldStringValue = "План-\(date.formatted(.iso8601.year().month().day())).html"; panel.allowedContentTypes = [.html, .svg]
         guard panel.runModal() == .OK, let url = panel.url else { return }
         let days = weekMode ? (0..<7).map { monday.addingDays($0) } : [date]
-        let htmlDays = days.map { day in
-            let tasks = (visibleTasks + overlayTasks).filter { $0.day == day }.sorted { ($0.startsAt ?? "99:99") < ($1.startsAt ?? "99:99") }
-            let taskRows = tasks.map { task in "<li><time>\(escape(task.startsAt ?? ""))\(task.endsAt.map { "–\(escape($0))" } ?? "")</time> <b>\(escape(task.title))</b> \(task.isDone ? "✓" : "")</li>" }.joined()
-            let lessonRows = lessons(on: day).map { lesson in "<li class='class'><time>\(escape(lesson.startsAt))–\(escape(lesson.endsAt))</time> <b>\(escape(lesson.subject))</b> <small>\(escape([lesson.room, lesson.groupName].filter { !$0.isEmpty }.joined(separator: " · ")))</small></li>" }.joined()
-            return "<section><h2>\(escape(day.russianDay.capitalized))</h2><ul>\(lessonRows)\(taskRows)</ul></section>"
-        }.joined()
         let pageTitle = weekMode ? weekTitle : date.russianDay
         if url.pathExtension.lowercased() == "svg" {
             let lines = days.enumerated().flatMap { index, day -> [String] in
-                let entries = (visibleTasks + overlayTasks).filter { $0.day == day }.map { "\($0.startsAt ?? "") \($0.title)" } + lessons(on: day).map { "\($0.startsAt) \($0.subject)" }
+                let entries = scheduleTasks.filter { $0.day == day }.map { "\($0.startsAt ?? "") \($0.title)" } + lessons(on: day).map { "\($0.startsAt) \($0.subject)" }
                 return ["<text x='30' y='\(44 + index * 250)' class='head'>\(escape(day.formatted(.dateTime.locale(Locale(identifier: "ru_RU")).weekday(.wide).day().month(.wide))))</text>"] + entries.enumerated().map { row, text in "<text x='36' y='\(78 + index * 250 + row * 27)' class='row'>\(escape(text))</text>" }
             }.joined()
             let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='900' height='\(max(260, days.count * 250))' viewBox='0 0 900 \(max(260, days.count * 250))'><style>text{font:16px -apple-system, sans-serif;fill:#252932}.head{font-size:22px;font-weight:700}.row{font-size:15px}</style><rect width='100%' height='100%' rx='24' fill='#faf9f6'/><text x='30' y='30' class='head'>\(escape(pageTitle)) · \(escape(selectedPersonName))</text>\(lines)</svg>"
             try? svg.write(to: url, atomically: true, encoding: .utf8)
         } else {
-            let html = "<!doctype html><meta charset='utf-8'><meta name='viewport' content='width=device-width'><title>\(escape(pageTitle))</title><style>body{font:16px system-ui;max-width:800px;margin:36px auto;padding:0 18px;color:#252932;background:#faf9f6}h1{font-size:28px}section{margin:20px 0;padding:16px;background:white;border-radius:16px}li{padding:10px 4px;border-bottom:1px solid #eee;list-style:none}ul{padding:0}time{font-variant-numeric:tabular-nums;color:#777;margin-right:12px}.class{color:#654c91}small{color:#777}</style><h1>\(escape(pageTitle))</h1><p>\(escape(selectedPersonName))\(overlayPerson.map { " · наложено: \(escape($0.name))" } ?? "")</p>\(htmlDays)"
+            let html = scheduleSnapshot().html(includeOverlay: true, busyOnly: false)
             try? html.write(to: url, atomically: true, encoding: .utf8)
         }
     }
-    private func clockMinutes(_ value: String) -> Int { let parts = value.split(separator: ":").compactMap { Int($0) }; return parts.count == 2 ? parts[0] * 60 + parts[1] : 0 }
+    private func clockMinutes(_ value: String) -> Int { plannerClockMinutes(value) ?? 0 }
     private func escape(_ value: String) -> String { value.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: ">", with: "&gt;").replacingOccurrences(of: "\"", with: "&quot;") }
 }
 
@@ -761,16 +864,14 @@ struct TaskEditor: View {
     @State private var startsAt = ""
     @State private var endsAt = ""
     @State private var selectedTags: Set<UUID> = []
-    @State private var icon = PlannerIcon.taskDefault
     init(task: PlannerTask?, date: Date, personID: UUID?, tags: [PlannerTag]) {
         self.task = task; self.date = date; self.personID = personID; self.tags = tags
-        _title = State(initialValue: task?.title ?? ""); _details = State(initialValue: task?.details ?? ""); _day = State(initialValue: task?.day ?? date); _startsAt = State(initialValue: task?.startsAt ?? ""); _endsAt = State(initialValue: task?.endsAt ?? ""); _selectedTags = State(initialValue: Set(task?.tagIDs ?? [])); _icon = State(initialValue: task?.icon ?? PlannerIcon.taskDefault)
+        _title = State(initialValue: task?.title ?? ""); _details = State(initialValue: task?.details ?? ""); _day = State(initialValue: task?.day ?? date); _startsAt = State(initialValue: task?.startsAt ?? ""); _endsAt = State(initialValue: task?.endsAt ?? ""); _selectedTags = State(initialValue: Set(task?.tagIDs ?? []))
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text(task == nil ? "Новая задача" : "Задача").font(.title2.weight(.semibold))
             TextField("Название", text: $title).textFieldStyle(.roundedBorder)
-            PlannerIconPicker(selection: $icon, title: "Значок задачи")
             TextField("Описание", text: $details, axis: .vertical).lineLimit(2...5).textFieldStyle(.roundedBorder)
             DatePicker("Дата", selection: $day, displayedComponents: .date)
             HStack { TextField("Начало", text: $startsAt).textFieldStyle(.roundedBorder); TextField("Конец", text: $endsAt).textFieldStyle(.roundedBorder) }
@@ -802,8 +903,8 @@ struct TaskEditor: View {
     }
     private func save() {
         let start = startsAt.trimmingCharacters(in: .whitespaces); let end = endsAt.trimmingCharacters(in: .whitespaces)
-        if let task { task.title = title; task.details = details; task.day = day.plannerDay; task.startsAt = start.isEmpty ? nil : start; task.endsAt = end.isEmpty ? nil : end; task.tagIDs = Array(selectedTags); task.icon = icon }
-        else { context.insert(PlannerTask(title: title, details: details, day: day, startsAt: start.isEmpty ? nil : start, endsAt: end.isEmpty ? nil : end, personID: personID, tagIDs: Array(selectedTags), icon: icon)) }
+        if let task { task.title = title; task.details = details; task.day = day.plannerDay; task.startsAt = start.isEmpty ? nil : start; task.endsAt = end.isEmpty ? nil : end; task.tagIDs = Array(selectedTags) }
+        else { context.insert(PlannerTask(title: title, details: details, day: day, startsAt: start.isEmpty ? nil : start, endsAt: end.isEmpty ? nil : end, personID: personID, tagIDs: Array(selectedTags))) }
         try? context.save(); dismiss()
     }
 }

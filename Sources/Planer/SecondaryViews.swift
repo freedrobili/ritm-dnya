@@ -17,8 +17,12 @@ struct ClassesView: View {
             HStack { VStack(alignment: .leading) { Text("Расписание пар").font(.largeTitle.bold()); Text("Повторяется каждую неделю с учётом чётности и семестра").foregroundStyle(.secondary) }; Spacer(); Button("Добавить пару", systemImage: "plus") { adding = true }.buttonStyle(.borderedProminent) }
             HStack {
                 Picker("График", selection: $filterPerson) { Text("Я").tag(Optional<UUID>.none); ForEach(people) { Text($0.name).tag(Optional($0.id)) } }.frame(width: 220)
-                DatePicker("Начало семестра", selection: settingBinding("semester_start"), displayedComponents: .date)
-                DatePicker("Конец", selection: settingBinding("semester_end"), displayedComponents: .date)
+                if let semester = ScheduleSemester.imported(personID: filterPerson, settings: settings) {
+                    Text(importedSemesterLabel(semester)).foregroundStyle(.secondary)
+                } else {
+                    DatePicker("Начало семестра", selection: settingBinding("semester_start"), displayedComponents: .date)
+                    DatePicker("Конец", selection: settingBinding("semester_end"), displayedComponents: .date)
+                }
             }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
@@ -50,6 +54,15 @@ struct ClassesView: View {
             }
         }.padding(24).sheet(isPresented: $adding) { ClassEditor(lesson: nil, people: people, personID: filterPerson) }.sheet(item: $editing) { ClassEditor(lesson: $0, people: people, personID: $0.personID) }
     }
+    private func importedSemesterLabel(_ semester: ScheduleSemester) -> String {
+        switch (semester.start, semester.end) {
+        case let (start?, end?): "Семестр из файла · \(start) – \(end)"
+        case let (start?, nil): "Семестр из файла · с \(start)"
+        case let (nil, end?): "Семестр из файла · до \(end)"
+        case (nil, nil): "В файле нет границ семестра"
+        }
+    }
+
     private func settingBinding(_ key: String) -> Binding<Date> {
         Binding(get: { settings.first(where: { $0.key == key }).flatMap { parsePlannerDate($0.value) } ?? Date.now }, set: { date in
             if let existing = settings.first(where: { $0.key == key }) { existing.value = iso(date) } else { context.insert(PlannerSetting(key: key, value: iso(date))) }; save()
@@ -108,13 +121,24 @@ struct PeopleView: View {
     @Environment(\.modelContext) private var context
     @Query(sort: \PlannerPerson.position) private var people: [PlannerPerson]
     @Query private var tasks: [PlannerTask]
+    @Query private var projects: [TaskProject]
     @Query private var classes: [ClassMeeting]
+    @Query private var settings: [PlannerSetting]
+    let shareOwn: () -> Void
+    let importFriend: () -> Void
+    let compare: (UUID) -> Void
     @State private var name = ""
     @State private var color = "blue"
     @State private var personToDelete: PlannerPerson?
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            Text("Люди").font(.largeTitle.bold())
+            HStack {
+                Text("Люди").font(.largeTitle.bold())
+                Spacer()
+                Button("Отправить мой график", systemImage: "square.and.arrow.up", action: shareOwn)
+                Button("Импортировать график", systemImage: "square.and.arrow.down", action: importFriend)
+                    .buttonStyle(.borderedProminent)
+            }
             Text("Ведите расписания близких отдельно, переключайтесь между ними и накладывайте графики в планере.").foregroundStyle(.secondary)
             HStack { TextField("Имя человека", text: $name).textFieldStyle(.roundedBorder).frame(maxWidth: 260); colorPicker; Button("Добавить", systemImage: "plus") { add() }.buttonStyle(.borderedProminent).disabled(name.trimmingCharacters(in: .whitespaces).isEmpty) }
             ScrollView {
@@ -135,6 +159,8 @@ struct PeopleView: View {
                             Spacer(minLength: 8)
                             Text("\(tasks.filter { $0.personID == person.id && $0.deletedAt == nil }.count) задач · \(classes.filter { $0.personID == person.id }.count) пар")
                                 .foregroundStyle(.secondary)
+                            Button("Наложить") { compare(person.id) }
+                                .help("Наложить график \(person.name) на мой")
                             Button(role: .destructive) { personToDelete = person } label: { Image(systemName: "trash") }
                                 .accessibilityLabel("Удалить график: \(person.name)").help("Удалить график")
                         }
@@ -150,15 +176,24 @@ struct PeopleView: View {
         ), presenting: personToDelete) { person in
             Button("Удалить", role: .destructive) { remove(person) }
         } message: { person in
-            Text("График «\(person.name)», его задачи и пары будут удалены.")
+            Text("График «\(person.name)», его проекты, задачи и пары будут удалены.")
         }
     }
     private var colorPicker: some View { Picker("Цвет", selection: $color) { ForEach(Array(PlannerPalette.colors.keys.sorted()), id: \.self) { Text(PlannerPalette.label(for: $0)).tag($0) } }.frame(width: 130) }
     private func add() { context.insert(PlannerPerson(name: name.trimmingCharacters(in: .whitespaces), color: color, position: people.count)); try? context.save(); name = "" }
-    private func remove(_ person: PlannerPerson) { tasks.filter { $0.personID == person.id }.forEach(context.delete); classes.filter { $0.personID == person.id }.forEach(context.delete); context.delete(person); try? context.save() }
+    private func remove(_ person: PlannerPerson) {
+        tasks.filter { $0.personID == person.id }.forEach(context.delete)
+        projects.filter { $0.personID == person.id }.forEach(context.delete)
+        classes.filter { $0.personID == person.id }.forEach(context.delete)
+        if let semester = settings.first(where: { $0.key == ScheduleSemester.key(for: person.id) }) {
+            context.delete(semester)
+        }
+        context.delete(person)
+        try? context.save()
+    }
 }
 
-struct HabitsView: View {
+struct WorkoutsView: View {
     @Environment(\.modelContext) private var context
     @Query(sort: \Habit.position) private var habits: [Habit]
     @Query private var marks: [HabitMark]
@@ -167,6 +202,22 @@ struct HabitsView: View {
     @State private var weekdays = Set(1...7)
     @State private var target = 1
     @State private var editing: Habit?
+    @State private var rowFrames: [UUID: CGRect] = [:]
+    @GestureState private var dragLocation: CGPoint?
+    private let tableSpace = "workoutTable"
+
+    private struct RowFrames: PreferenceKey {
+        static let defaultValue: [UUID: CGRect] = [:]
+        static func reduce(value: inout [UUID: CGRect], nextValue: () -> [UUID: CGRect]) {
+            value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+        }
+    }
+
+    private func target(at point: CGPoint) -> UUID? {
+        rowFrames.first { $0.value.insetBy(dx: 0, dy: -6).contains(point) }?.key
+    }
+
+    @State private var orderSaveFailed = false
     private var monday: Date { Calendar(identifier: .iso8601).dateInterval(of: .weekOfYear, for: week)?.start.plannerDay ?? week }
     @Environment(\.rhythmPalette) private var palette
 
@@ -174,7 +225,7 @@ struct HabitsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 HStack {
-                    Text("Привычки").font(.largeTitle.bold())
+                    Text("Тренировки").font(.largeTitle.bold())
                     Spacer()
                     Button { week = week.addingDays(-7) } label: { Image(systemName: "chevron.left") }
                         .accessibilityLabel("Предыдущая неделя")
@@ -182,9 +233,9 @@ struct HabitsView: View {
                     Button { week = week.addingDays(7) } label: { Image(systemName: "chevron.right") }
                         .accessibilityLabel("Следующая неделя")
                 }
-                SectionCard("Новая привычка") {
+                SectionCard("Новая тренировка") {
                     HStack(spacing: 12) {
-                        TextField("Название привычки", text: $name).textFieldStyle(.roundedBorder)
+                        TextField("Название тренировки", text: $name).textFieldStyle(.roundedBorder)
                         Stepper("Раз в день: \(target)", value: $target, in: 1...50)
                         Button("Добавить", systemImage: "plus", action: addHabit)
                             .buttonStyle(.borderedProminent)
@@ -194,7 +245,7 @@ struct HabitsView: View {
                 }
                 SectionCard(monday.formatted(.dateTime.day().month(.wide)) + " – " + monday.addingDays(6).formatted(.dateTime.day().month(.wide))) {
                     HStack(spacing: 4) {
-                        Text("Привычка").frame(width: 164, alignment: .leading)
+                        Text("Тренировка").frame(width: 164, alignment: .leading)
                         ForEach(0..<7, id: \.self) { offset in
                             let day = monday.addingDays(offset)
                             Text(day.formatted(.dateTime.weekday(.abbreviated).day()))
@@ -206,30 +257,68 @@ struct HabitsView: View {
                         Color.clear.frame(width: 32, height: 1).accessibilityHidden(true)
                     }.font(.caption.weight(.semibold)).foregroundStyle(palette.muted)
                     if habits.isEmpty {
-                        ContentUnavailableView("Привычек пока нет", systemImage: "checkmark.circle", description: Text("Добавьте первую привычку выше."))
+                        ContentUnavailableView("Тренировок пока нет", systemImage: "dumbbell", description: Text("Добавьте первую тренировку выше."))
                             .frame(maxWidth: .infinity)
                     }
                     ForEach(habits) { habit in
                         Divider()
                         habitRow(habit)
+                            .contentShape(Rectangle())
+                            .background {
+                                if let dragLocation, target(at: dragLocation) == habit.id {
+                                    RoundedRectangle(cornerRadius: palette.controlRadius)
+                                        .fill(palette.selected)
+                                }
+                            }
+                            .background {
+                                GeometryReader { geometry in
+                                    Color.clear.preference(key: RowFrames.self, value: [
+                                        habit.id: geometry.frame(in: .named(tableSpace))
+                                    ])
+                                }
+                            }
                     }
                 }
             }
             .padding(24)
         }
-        .sheet(item: $editing) { HabitEditor(habit: $0) }
+        .coordinateSpace(name: tableSpace)
+        .onPreferenceChange(RowFrames.self) { [binding = $rowFrames] frames in
+            binding.wrappedValue = frames
+        }
+        .alert("Не удалось сохранить порядок тренировок", isPresented: $orderSaveFailed) {
+            Button("Хорошо") {}
+        }
+        .sheet(item: $editing) { WorkoutEditor(habit: $0) }
     }
 
     private func habitRow(_ habit: Habit) -> some View {
         HStack(spacing: 4) {
+            Image(systemName: "line.3.horizontal")
+                .font(.subheadline)
+                .foregroundStyle(palette.muted)
+                .frame(width: 24, height: 32)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 4, coordinateSpace: .named(tableSpace))
+                        .updating($dragLocation) { value, location, _ in location = value.location }
+                        .onEnded { value in
+                            if let destination = self.target(at: value.location) {
+                                _ = moveWorkout(habit.id, to: destination)
+                            }
+                        }
+                )
+                .help("Перетащите тренировку выше или ниже")
+                .accessibilityLabel("Переместить тренировку \(habit.name)")
+
             Button { editing = habit } label: {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(habit.name).font(.headline).lineLimit(2)
                     Text("Цель: \(habit.dailyTarget) в день").font(.caption).foregroundStyle(palette.muted)
                 }
-                .frame(width: 164, alignment: .leading)
+                .frame(width: 136, alignment: .leading)
                 .contentShape(Rectangle())
-            }.buttonStyle(RhythmPressStyle()).help("Изменить привычку")
+            }.buttonStyle(RhythmPressStyle()).help("Изменить тренировку")
             ForEach(0..<7, id: \.self) { offset in
                 habitCell(habit, day: monday.addingDays(offset))
             }
@@ -239,11 +328,40 @@ struct HabitsView: View {
             }.frame(width: 88)
             Menu {
                 Button("Изменить") { editing = habit }
+                if let index = habits.firstIndex(where: { $0.id == habit.id }) {
+                    Button("Переместить выше", systemImage: "arrow.up") {
+                        _ = moveWorkout(habit.id, to: habits[index - 1].id)
+                    }.disabled(index == 0)
+                    Button("Переместить ниже", systemImage: "arrow.down") {
+                        _ = moveWorkout(habit.id, to: habits[index + 1].id)
+                    }.disabled(index == habits.count - 1)
+                }
                 Button("Удалить", role: .destructive) { remove(habit) }
             } label: { Image(systemName: "ellipsis.circle") }
             .menuIndicator(.hidden)
             .frame(width: 32)
             .accessibilityLabel("Действия: \(habit.name)")
+        }
+    }
+
+    private func moveWorkout(_ sourceID: UUID, to targetID: UUID) -> Bool {
+        var ordered = habits
+        guard let source = ordered.firstIndex(where: { $0.id == sourceID }),
+              let target = ordered.firstIndex(where: { $0.id == targetID }) else { return false }
+        guard source != target else { return true }
+
+        let moved = ordered.remove(at: source)
+        ordered.insert(moved, at: target)
+        for (index, habit) in ordered.enumerated() where habit.position != index {
+            habit.position = index
+        }
+        do {
+            try context.save()
+            return true
+        } catch {
+            context.rollback()
+            orderSaveFailed = true
+            return false
         }
     }
 
@@ -286,7 +404,7 @@ struct HabitsView: View {
     private func addHabit() {
         let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty, !weekdays.isEmpty else { return }
-        context.insert(Habit(name: title, weekdays: weekdays.sorted(), dailyTarget: target, position: habits.count))
+        context.insert(Habit(name: title, weekdays: weekdays.sorted(), dailyTarget: target, position: (habits.last?.position ?? -1) + 1))
         try? context.save()
         name = ""
     }
@@ -314,7 +432,7 @@ struct HabitsView: View {
     }
 }
 
-struct HabitEditor: View {
+struct WorkoutEditor: View {
     @Environment(\.modelContext) private var context
     @Environment(\.dismiss) private var dismiss
     let habit: Habit
@@ -325,7 +443,7 @@ struct HabitEditor: View {
     init(habit: Habit) { self.habit = habit; _name = State(initialValue: habit.name); _color = State(initialValue: habit.color); _weekdays = State(initialValue: Set(habit.weekdays)); _target = State(initialValue: habit.dailyTarget) }
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Изменить привычку").font(.title2.bold())
+            Text("Изменить тренировку").font(.title2.bold())
             TextField("Название", text: $name).textFieldStyle(.roundedBorder)
             Picker("Цвет", selection: $color) { ForEach(Array(PlannerPalette.colors.keys.sorted()), id: \.self) { Text(PlannerPalette.label(for: $0)).tag($0) } }
             Stepper("Цель в день: \(target)", value: $target, in: 1...50)
@@ -443,7 +561,7 @@ struct AppearanceView: View {
                 SectionCard("Фон карточек") { Picker("Палитра", selection: $surface) { Text("Бумага").tag("paper"); Text("Чистый").tag("white"); Text("Тёплый").tag("warm"); Text("Шалфей").tag("sage"); Text("Небо").tag("sky") }.pickerStyle(.segmented) }
                 SectionCard("Шрифт и размеры") { VStack(alignment: .leading, spacing: 10) { Picker("Стиль текста", selection: Binding(get: { ["classic", "rounded", "mono"].contains(font) ? font : "system" }, set: { font = $0 })) { Text("Системный").tag("system"); Text("Книжный").tag("classic"); Text("Мягкий").tag("rounded"); Text("Моно").tag("mono") }; Picker("Размер", selection: $textSize) { Text("Меньше").tag("s"); Text("Обычный").tag("m"); Text("Крупнее").tag("l") }.pickerStyle(.segmented) } }
                 SectionCard("Ширина страницы") { Picker("Макет", selection: $width) { Text("Узкий").tag("narrow"); Text("Обычный").tag("normal"); Text("Широкий").tag("wide") }.pickerStyle(.segmented) }
-                SectionCard("Часы в расписании") { HStack { Picker("С", selection: $dayStart) { ForEach(0..<24, id: \.self) { Text(String(format: "%02d:00", $0)).tag($0) } }; Picker("До", selection: $dayEnd) { ForEach(min(max(dayStart, 0), 23)..<24, id: \.self) { Text(String(format: "%02d:00", $0)).tag($0) } } } }
+                SectionCard("Часы в расписании") { HStack { Picker("Начало пустого дня", selection: $dayStart) { ForEach(0..<24, id: \.self) { Text(String(format: "%02d:00", $0)).tag($0) } }; Picker("До", selection: $dayEnd) { ForEach(min(max(dayStart, 0), 23)..<24, id: \.self) { Text(String(format: "%02d:00", $0)).tag($0) } } } }
                 SectionCard("Цвет пар") { ColorPicker("Выбрать цвет", selection: Binding(get: { PlannerPalette.color(lessonColor) }, set: { lessonColor = $0.hexString }), supportsOpacity: false) }
                 SectionCard("Плотность и скругление") { VStack(alignment: .leading, spacing: 10) { Picker("Расположение", selection: $density) { Text("Компактно").tag("compact"); Text("Обычно").tag("comfortable"); Text("Просторно").tag("spacious") }.pickerStyle(.segmented); HStack { Text("Скругление карточек"); Slider(value: $corner, in: 6...22, step: 1); Text("\(Int(corner)) pt").monospacedDigit() } } }
             }.padding(24).frame(maxWidth: 760, alignment: .leading)

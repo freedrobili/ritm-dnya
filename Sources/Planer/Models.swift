@@ -11,14 +11,31 @@ import SwiftUI
     var startsAt: String?
     var endsAt: String?
     var isDone: Bool
+    var isInProgress: Bool = false
+    var isBoardTask: Bool?
+    var projectID: UUID?
+    var attachmentManifest: Data?
     var deletedAt: Date?
     var personID: UUID?
     var tagIDs: [UUID]
     var createdAt: Date
     var icon: String?
-    init(id: UUID = UUID(), legacyID: Int? = nil, title: String, details: String = "", day: Date = .now, startsAt: String? = nil, endsAt: String? = nil, isDone: Bool = false, deletedAt: Date? = nil, personID: UUID? = nil, tagIDs: [UUID] = [], createdAt: Date = .now, icon: String? = nil) {
+    init(id: UUID = UUID(), legacyID: Int? = nil, title: String, details: String = "", day: Date = .now, startsAt: String? = nil, endsAt: String? = nil, isDone: Bool = false, deletedAt: Date? = nil, personID: UUID? = nil, tagIDs: [UUID] = [], createdAt: Date = .now, icon: String? = nil, isBoardTask: Bool = false) {
         self.id = id; self.legacyID = legacyID; self.title = title; self.details = details; self.day = Calendar.current.startOfDay(for: day)
+        self.isBoardTask = isBoardTask
         self.startsAt = startsAt; self.endsAt = endsAt; self.isDone = isDone; self.deletedAt = deletedAt; self.personID = personID; self.tagIDs = tagIDs; self.createdAt = createdAt; self.icon = icon
+    }
+}
+
+@Model final class TaskProject {
+    @Attribute(.unique) var id: UUID
+    var name: String
+    var personID: UUID?
+
+    init(name: String, personID: UUID?) {
+        self.id = UUID()
+        self.name = name
+        self.personID = personID
     }
 }
 
@@ -95,9 +112,9 @@ import SwiftUI
 }
 
 enum PlannerSection: String, CaseIterable, Identifiable {
-    case planner = "Планер", tasks = "Задачи", classes = "Пары", people = "Люди", habits = "Привычки", statistics = "Статистика", appearance = "Оформление"
+    case planner = "Планер", tasks = "Проекты", classes = "Пары", people = "Люди", workouts = "Тренировки", statistics = "Статистика", appearance = "Оформление"
     var id: String { rawValue }
-    var symbol: String { switch self { case .planner: "calendar.day.timeline.left"; case .tasks: "checklist"; case .classes: PlannerIcon.lesson; case .people: "person.2"; case .habits: "checkmark.circle"; case .statistics: "chart.bar"; case .appearance: "paintpalette" } }
+    var symbol: String { switch self { case .planner: "calendar.day.timeline.left"; case .tasks: "checklist"; case .classes: PlannerIcon.lesson; case .people: "person.2"; case .workouts: "dumbbell"; case .statistics: "chart.bar"; case .appearance: "paintpalette" } }
 }
 
 enum PlannerPalette {
@@ -174,6 +191,14 @@ extension Date {
     func addingDays(_ count: Int) -> Date { Calendar.current.date(byAdding: .day, value: count, to: self) ?? self }
     var russianDay: String { formatted(.dateTime.locale(Locale(identifier: "ru_RU")).weekday(.wide).day().month(.wide)) }
 }
+
+func plannerClockMinutes(_ value: String?) -> Int? {
+    let parts = value?.split(separator: ":", omittingEmptySubsequences: false) ?? []
+    guard (2...3).contains(parts.count), let hour = Int(parts[0]), let minute = Int(parts[1]),
+          (0..<24).contains(hour), (0..<60).contains(minute) else { return nil }
+    return hour * 60 + minute
+}
+
 
 func parsePlannerDate(_ value: String) -> Date? {
     for format in ["yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd", "yyyy-MM-dd'T'HH:mm:ssXXXXX"] {
